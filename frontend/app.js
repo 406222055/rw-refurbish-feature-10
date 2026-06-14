@@ -1,7 +1,8 @@
 const state = {
   dashboard: null,
   statusFilter: 'all',
-  pendingSubmit: null
+  pendingSubmit: null,
+  selectedIds: new Set()
 };
 
 const money = new Intl.NumberFormat('zh-CN', {
@@ -20,6 +21,7 @@ const els = {
   pendingDiagnosis: document.querySelector('#pendingDiagnosis'),
   inRefurbishment: document.querySelector('#inRefurbishment'),
   readyCount: document.querySelector('#readyCount'),
+  cancelledCount: document.querySelector('#cancelledCount'),
   quotedAmount: document.querySelector('#quotedAmount'),
   grossProfit: document.querySelector('#grossProfit'),
   actionDialog: document.querySelector('#actionDialog'),
@@ -28,7 +30,11 @@ const els = {
   dialogCancelBtn: document.querySelector('#dialogCancelBtn'),
   dialogTitle: document.querySelector('#dialogTitle'),
   dialogBody: document.querySelector('#dialogBody'),
-  dialogSubmitBtn: document.querySelector('#dialogSubmitBtn')
+  dialogSubmitBtn: document.querySelector('#dialogSubmitBtn'),
+  batchToolbar: document.querySelector('#batchToolbar'),
+  selectAllCheckbox: document.querySelector('#selectAllCheckbox'),
+  selectedCount: document.querySelector('#selectedCount'),
+  batchCancelBtn: document.querySelector('#batchCancelBtn')
 };
 
 async function request(url, options = {}) {
@@ -69,8 +75,48 @@ function badgeClass(order) {
   return '';
 }
 
+function getFilteredOrders() {
+  if (!state.dashboard) return [];
+  return state.dashboard.orders.filter(order => {
+    return state.statusFilter === 'all' || order.status === state.statusFilter;
+  });
+}
+
+function getCancelableOrders() {
+  return getFilteredOrders().filter(order => order.canCancel);
+}
+
+function updateBatchToolbar() {
+  const cancelableCount = getCancelableOrders().length;
+  if (cancelableCount > 0 || state.selectedIds.size > 0) {
+    els.batchToolbar.classList.remove('hidden');
+  } else {
+    els.batchToolbar.classList.add('hidden');
+  }
+
+  els.selectedCount.textContent = state.selectedIds.size;
+
+  const allCancelable = getCancelableOrders();
+  const allCancelableIds = allCancelable.map(o => o.id);
+  const allSelected = allCancelableIds.length > 0 && allCancelableIds.every(id => state.selectedIds.has(id));
+  els.selectAllCheckbox.checked = allSelected;
+  els.selectAllCheckbox.indeterminate = state.selectedIds.size > 0 && !allSelected;
+
+  els.batchCancelBtn.disabled = state.selectedIds.size === 0;
+}
+
+function syncSelectedIds() {
+  const validIds = new Set(getCancelableOrders().map(o => o.id));
+  for (const id of [...state.selectedIds]) {
+    if (!validIds.has(id)) {
+      state.selectedIds.delete(id);
+    }
+  }
+}
+
 async function loadDashboard() {
   state.dashboard = await request('/api/dashboard');
+  syncSelectedIds();
   render();
 }
 
@@ -89,14 +135,13 @@ function renderStats() {
   els.pendingDiagnosis.textContent = stats.pendingDiagnosis;
   els.inRefurbishment.textContent = stats.inRefurbishment;
   els.readyCount.textContent = stats.ready;
+  els.cancelledCount.textContent = stats.cancelled;
   els.quotedAmount.textContent = money.format(stats.quotedAmount);
   els.grossProfit.textContent = money.format(stats.grossProfit);
 }
 
 function renderOrders() {
-  const orders = state.dashboard.orders.filter(order => {
-    return state.statusFilter === 'all' || order.status === state.statusFilter;
-  });
+  const orders = getFilteredOrders();
 
   if (!orders.length) {
     els.orderList.innerHTML = '<div class="empty">当前筛选下没有工单</div>';
@@ -111,10 +156,19 @@ function renderOrders() {
     const refurbishText = order.refurbishments.length
       ? order.refurbishments.map(item => `${escapeHtml(item.operator)} ${escapeHtml(item.content)} (${item.hours}h)`).join('；')
       : '尚未记录翻新动作';
+    const cancelText = order.cancelDetail
+      ? `<p><strong>取消原因：</strong>${escapeHtml(order.cancelDetail.reason)}<br><strong>设备去向：</strong>${escapeHtml(order.cancelDetail.destination)}<br><strong>操作人：</strong>${escapeHtml(order.cancelDetail.operator)} · ${formatTime(order.cancelDetail.cancelledAt)}</p>`
+      : '';
+    const isSelected = state.selectedIds.has(order.id);
+    const checkboxDisabled = !order.canCancel;
+    const checkboxTitle = checkboxDisabled ? '已交付或已取消的工单不可选中' : '选中用于批量操作';
 
     return `
-      <article class="order-card">
+      <article class="order-card ${isSelected ? 'card-selected' : ''}">
         <div class="card-main">
+          <div class="card-select">
+            <input type="checkbox" class="order-checkbox" data-id="${order.id}" ${isSelected ? 'checked' : ''} ${checkboxDisabled ? 'disabled' : ''} title="${checkboxTitle}" />
+          </div>
           <div>
             <div class="badge-row">
               <span class="badge ${badgeClass(order)}">${escapeHtml(order.statusLabel)}</span>
@@ -143,6 +197,7 @@ function renderOrders() {
         <div class="timeline">
           <p><strong>问题：</strong>${escapeHtml(order.diagnosis?.fault || '等待技师诊断')}</p>
           <p><strong>翻新记录：</strong>${refurbishText}</p>
+          ${cancelText}
           <p><strong>更新：</strong>${formatTime(order.updatedAt)}</p>
         </div>
 
@@ -165,6 +220,7 @@ function render() {
   renderStatusOptions();
   renderStats();
   renderOrders();
+  updateBatchToolbar();
 }
 
 function formValues(form) {
@@ -297,12 +353,103 @@ function deliverDialog(order) {
 function cancelDialog(order) {
   openDialog(`取消 ${order.orderNo}`, `
     <label class="full">取消原因<textarea name="reason" required>客户取消翻新。</textarea></label>
+    <label>操作人<input name="operator" required value="管理员" /></label>
+    <label>设备去向
+      <select name="destination">
+        <option>退回客户</option>
+        <option>门店回收</option>
+        <option>报废处理</option>
+        <option>待协商</option>
+      </select>
+    </label>
   `, '确认取消', async payload => {
     await request(`/api/workorders/${order.id}/cancel`, { method: 'POST', body: JSON.stringify(payload) });
   });
 }
 
+function batchCancelDialog() {
+  const selectedOrders = [...state.selectedIds].map(id => findOrder(id)).filter(Boolean);
+  if (!selectedOrders.length) return;
+
+  const previewHtml = selectedOrders.map(order => `
+    <div class="batch-preview-item">
+      <span class="batch-preview-no">${escapeHtml(order.orderNo)}</span>
+      <span class="batch-preview-status badge ${badgeClass(order)}">${escapeHtml(order.statusLabel)}</span>
+      <span class="batch-preview-device">${escapeHtml(order.device.brand)} ${escapeHtml(order.device.model)}</span>
+      <span class="batch-preview-customer">${escapeHtml(order.customer.name)}</span>
+    </div>
+  `).join('');
+
+  openDialog(`批量取消（${selectedOrders.length} 条工单）`, `
+    <p class="full batch-hint">已勾选 <strong>${selectedOrders.length}</strong> 条工单，以下工单将被批量取消：</p>
+    <div class="full batch-preview-list">${previewHtml}</div>
+    <label class="full">统一取消原因<textarea name="reason" required>客户集中放弃维修 / 门店批量退货。</textarea></label>
+    <label>操作人<input name="operator" required value="管理员" /></label>
+    <label>设备去向
+      <select name="destination">
+        <option>退回客户</option>
+        <option>门店回收</option>
+        <option>报废处理</option>
+        <option>待协商</option>
+      </select>
+    </label>
+    <p class="full batch-hint-danger">⚠️ 已交付和已取消的工单将被自动跳过，系统会在结果中单独列出失败项。</p>
+  `, '确认批量取消', async payload => {
+    const result = await request('/api/workorders/batch-cancel', {
+      method: 'POST',
+      body: JSON.stringify({
+        ids: [...state.selectedIds],
+        reason: payload.reason,
+        operator: payload.operator,
+        destination: payload.destination
+      })
+    });
+    state.selectedIds.clear();
+    state.dashboard = result.dashboard;
+    render();
+    showBatchCancelResult(result);
+  });
+}
+
+function showBatchCancelResult(result) {
+  const successHtml = result.success.length ? `
+    <div class="result-block result-success">
+      <h4>✅ 成功取消 ${result.successCount} 条</h4>
+      <ul>${result.success.map(item => `<li>${escapeHtml(item.orderNo)}</li>`).join('')}</ul>
+    </div>
+  ` : '';
+
+  const failedHtml = result.failed.length ? `
+    <div class="result-block result-failed">
+      <h4>❌ 失败 ${result.failedCount} 条</h4>
+      <ul>${result.failed.map(item => `<li><strong>${escapeHtml(item.orderNo)}</strong>：${escapeHtml(item.reason)}</li>`).join('')}</ul>
+    </div>
+  ` : '';
+
+  openDialog('批量取消结果', `
+    <div class="full result-summary">
+      <p>共处理 <strong>${result.total}</strong> 条工单，成功 <strong class="text-success">${result.successCount}</strong> 条，失败 <strong class="text-danger">${result.failedCount}</strong> 条。</p>
+    </div>
+    ${successHtml}
+    ${failedHtml}
+  `, '我知道了', async () => {});
+}
+
 function handleOrderAction(event) {
+  const checkbox = event.target.closest('input.order-checkbox');
+  if (checkbox) {
+    event.stopPropagation();
+    const id = checkbox.dataset.id;
+    if (checkbox.checked) {
+      state.selectedIds.add(id);
+    } else {
+      state.selectedIds.delete(id);
+    }
+    renderOrders();
+    updateBatchToolbar();
+    return;
+  }
+
   const button = event.target.closest('button[data-action]');
   if (!button || button.disabled) return;
   const order = findOrder(button.dataset.id);
@@ -339,13 +486,31 @@ async function submitAction(event) {
 els.refreshBtn.addEventListener('click', loadDashboard);
 els.statusFilter.addEventListener('change', event => {
   state.statusFilter = event.target.value;
-  renderOrders();
+  syncSelectedIds();
+  render();
 });
 els.intakeForm.addEventListener('submit', submitIntake);
 els.orderList.addEventListener('click', handleOrderAction);
 els.actionForm.addEventListener('submit', submitAction);
 els.closeDialogBtn.addEventListener('click', () => els.actionDialog.close());
 els.dialogCancelBtn.addEventListener('click', () => els.actionDialog.close());
+
+els.selectAllCheckbox.addEventListener('change', event => {
+  const cancelableOrders = getCancelableOrders();
+  if (event.target.checked) {
+    for (const order of cancelableOrders) {
+      state.selectedIds.add(order.id);
+    }
+  } else {
+    for (const order of cancelableOrders) {
+      state.selectedIds.delete(order.id);
+    }
+  }
+  renderOrders();
+  updateBatchToolbar();
+});
+
+els.batchCancelBtn.addEventListener('click', batchCancelDialog);
 
 loadDashboard().catch(error => {
   els.orderList.innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;

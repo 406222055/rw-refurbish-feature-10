@@ -240,7 +240,14 @@ function buildOrderView(order) {
     canApprove: order.status === 'quoted' && order.quote && !order.quote.confirmed,
     canRefurbish: ['approved', 'refurbishing'].includes(order.status),
     canQualityCheck: ['refurbishing', 'qc'].includes(order.status) && order.refurbishments.length > 0,
-    canDeliver: order.status === 'ready'
+    canDeliver: order.status === 'ready',
+    canCancel: !['delivered', 'cancelled'].includes(order.status),
+    cancelDetail: order.status === 'cancelled' ? {
+      reason: order.cancelReason,
+      operator: order.cancelOperator,
+      destination: order.cancelDestination,
+      cancelledAt: order.cancelledAt
+    } : null
   };
 }
 
@@ -260,6 +267,7 @@ function getDashboard(store) {
       pendingDiagnosis: orders.filter(item => item.status === 'intake').length,
       inRefurbishment: orders.filter(item => ['approved', 'refurbishing', 'qc'].includes(item.status)).length,
       ready: orders.filter(item => item.status === 'ready').length,
+      cancelled: orders.filter(item => item.status === 'cancelled').length,
       quotedAmount,
       grossProfit
     },
@@ -391,9 +399,52 @@ function cancelOrder(order, payload) {
   if (order.status === 'delivered') {
     throw new Error('已交付工单不能取消');
   }
+  if (order.status === 'cancelled') {
+    throw new Error('工单已取消，不得重复操作');
+  }
+  const now = nowIso();
   order.status = 'cancelled';
   order.cancelReason = String(payload.reason || '手动取消').trim();
-  order.updatedAt = nowIso();
+  order.cancelOperator = String(payload.operator || '系统').trim();
+  order.cancelDestination = String(payload.destination || '退回客户').trim();
+  order.cancelledAt = now;
+  order.updatedAt = now;
+}
+
+function batchCancelOrders(store, payload) {
+  required(payload, ['ids', 'reason']);
+  const ids = Array.isArray(payload.ids) ? payload.ids : [];
+  if (!ids.length) {
+    throw new Error('请至少选择一条工单');
+  }
+  const reason = String(payload.reason).trim();
+  const operator = String(payload.operator || '系统').trim();
+  const destination = String(payload.destination || '退回客户').trim();
+
+  const success = [];
+  const failed = [];
+
+  for (const id of ids) {
+    const order = getWorkOrder(store, id);
+    if (!order) {
+      failed.push({ id, orderNo: '未知', reason: '工单不存在' });
+      continue;
+    }
+    try {
+      cancelOrder(order, { reason, operator, destination });
+      success.push({ id: order.id, orderNo: order.orderNo });
+    } catch (error) {
+      failed.push({ id: order.id, orderNo: order.orderNo, reason: error.message });
+    }
+  }
+
+  return {
+    success,
+    failed,
+    total: ids.length,
+    successCount: success.length,
+    failedCount: failed.length
+  };
 }
 
 async function handleApi(req, res, pathname) {
@@ -401,6 +452,14 @@ async function handleApi(req, res, pathname) {
 
   if (req.method === 'GET' && pathname === '/api/dashboard') {
     sendJson(res, 200, getDashboard(store));
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/workorders/batch-cancel') {
+    const payload = await readBody(req);
+    const result = batchCancelOrders(store, payload);
+    writeStore(store);
+    sendJson(res, 200, { ...result, dashboard: getDashboard(store) });
     return;
   }
 

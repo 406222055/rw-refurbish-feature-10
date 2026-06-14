@@ -38,6 +38,10 @@
             <strong id="readyCount">0</strong>
           </div>
           <div class="stat-tile">
+            <span>已取消</span>
+            <strong id="cancelledCount">0</strong>
+          </div>
+          <div class="stat-tile">
             <span>报价金额</span>
             <strong id="quotedAmount">¥0</strong>
           </div>
@@ -51,6 +55,14 @@
           <div>
             <h2>工单队列</h2>
             <p>从收机到诊断、报价、翻新、质检、交付。</p>
+          </div>
+          <div id="batchToolbar" class="batch-toolbar hidden">
+            <label class="select-all-label">
+              <input type="checkbox" id="selectAllCheckbox" />
+              <span>全选当前筛选</span>
+            </label>
+            <span class="selected-count"><strong id="selectedCount">0</strong> 条已选</span>
+            <button id="batchCancelBtn" class="danger-btn" type="button">批量取消</button>
           </div>
         </div>
         <div id="orderList" class="order-list"></div>
